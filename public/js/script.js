@@ -10,6 +10,12 @@
 const FALLBACK_IMAGE = "/vendor/image-domain-replace/img/default_image.png";
 const fallbackCache = new Map();
 const processingImages = new WeakSet();
+// Giới hạn gọi API: S3 lỗi thì mọi ảnh cùng lỗi, không được bắn 1 request/ảnh.
+const MAX_CONCURRENT = 2;     // số request đồng thời tối đa
+const MAX_REQUESTS = 20;      // tổng số request tối đa mỗi trang
+const MAX_FAILURES = 3;       // API báo lỗi liên tiếp bấy nhiêu lần thì dừng hẳn
+let activeRequests = 0, totalRequests = 0, failures = 0;
+const queue = [];
 
 // ========================================
 // CORE: Xử lý lỗi ảnh
@@ -44,24 +50,59 @@ function handleImageError(img) {
         return;
     }
 
-    // Call API
+    if (failures >= MAX_FAILURES || totalRequests >= MAX_REQUESTS) {
+        processingImages.delete(img);
+        return;
+    }
+    queue.push({ img, originalSrc, token: metaToken.getAttribute("content") });
+    pumpQueue();
+}
+
+function pumpQueue() {
+    while (activeRequests < MAX_CONCURRENT && queue.length) {
+        if (failures >= MAX_FAILURES || totalRequests >= MAX_REQUESTS) {
+            queue.splice(0).forEach(j => processingImages.delete(j.img));
+            return;
+        }
+        const job = queue.shift();
+        if (fallbackCache.has(job.originalSrc)) {
+            job.img.src = fallbackCache.get(job.originalSrc);
+            processingImages.delete(job.img);
+            continue;
+        }
+        activeRequests++;
+        totalRequests++;
+        requestFallback(job.img, job.originalSrc, job.token);
+    }
+}
+
+function requestFallback(img, originalSrc, token) {
+    const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), 8000) : null;
     fetch("/ajax/get-fallback-image-url", {
+        signal: ctrl ? ctrl.signal : undefined,
         method: "POST",
         headers: {
             "Content-Type": "application/json",
-            "X-CSRF-TOKEN": metaToken.getAttribute("content"),
+            "X-CSRF-TOKEN": token,
         },
         body: JSON.stringify({ imageUrl: originalSrc }),
     })
     .then(res => res.ok ? res.json() : null)
     .then(data => {
-        if (data?.fallbackImageUrl) {
+        if (data && data.fallbackImageUrl) {
             fallbackCache.set(originalSrc, data.fallbackImageUrl);
             img.src = data.fallbackImageUrl;
         }
+        if (data && data.success) failures = 0; else failures++;
     })
-    .catch(() => {})
-    .finally(() => processingImages.delete(img));
+    .catch(() => { failures++; })
+    .finally(() => {
+        if (timer) clearTimeout(timer);
+        processingImages.delete(img);
+        activeRequests--;
+        pumpQueue();
+    });
 }
 
 // ========================================

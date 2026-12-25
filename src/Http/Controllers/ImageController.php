@@ -5,6 +5,7 @@ namespace Sudo\ImageDomainReplace\Http\Controllers;
 use Illuminate\Http\Request;
 use Illuminate\Routing\Controller;
 use Illuminate\Support\Facades\Log;
+use Sudo\ImageDomainReplace\Support\ImageDomainState;
 class ImageController extends Controller
 {
     protected $oldDomains;
@@ -45,59 +46,90 @@ class ImageController extends Controller
      */
     public function getFallbackImageUrl(Request $request)
     {
-        // Set JSON response headers explicitly
-        $headers = [
-            'Content-Type' => 'application/json',
-            'X-Requested-With' => 'XMLHttpRequest'
-        ];
+        $headers = ['Content-Type' => 'application/json'];
+        $placeholder = config('image-domain-replace.fallback_image', '/vendor/core/core/base/img/placeholder.png');
+        $imageUrl = (string) $request->input('imageUrl', '');
 
-        try {
-            $imageUrl = $request->input('imageUrl'); // Note: script.js uses 'imageUrl' not 'image_url'
-            //log $imageUrl for debugging
+        if ($imageUrl === '' || strlen($imageUrl) > 2048) {
+            return response()->json(['success' => false, 'fallbackImageUrl' => $placeholder], 400, $headers);
+        }
 
-            if (!$imageUrl) {
-                $awsDomain = config('filesystems.disks.s3.domain') ?? config('filesystems.disks.do.domain', '');
-                $imageUrl = getOriginalImageUrlIDR($request->input('imageUrl', ''));
-                return response()->json([
-                    'success' => false,
-                    'fallbackImageUrl' => rtrim($awsDomain, '/'). '/' . ltrim($imageUrl, '/') . '?v=' . time(),
-                    'message' => 'Image URL is required'
-                ], 400, $headers);
-            }
-
-            $processedUrl = checkOrCreateInBucketIDR($imageUrl, $this->oldDomains);
-            $upload = getStorageDiskIDR();
-            $awsDomain = config('filesystems.disks.s3.domain') ?? config('filesystems.disks.do.domain', '');
-            $imageUrl = str_replace($awsDomain, '', $processedUrl);
- 
-            $fileExists = $upload->exists($imageUrl);
-
-            $fallbackImageUrl = null;
-            
-            if ($fileExists) {
-                $fallbackImageUrl = $processedUrl;
-            } else {
-                $fallbackImageUrl = config('image-domain-replace.fallback_image', '/vendor/core/core/base/img/placeholder.png');
-            }
-
+        // Đang dùng domain dự phòng: trả URL đã đổi domain, không chạm S3.
+        $backup = ImageDomainState::activeBackupDomain();
+        if ($backup !== null) {
+            $path = ltrim((string) parse_url($imageUrl, PHP_URL_PATH), '/');
             return response()->json([
                 'success' => true,
-                'request' => $imageUrl,
-                'fallbackImageUrl' => $fallbackImageUrl . '?v=' . time(),
-                'message' => $fileExists ? 'Image processed successfully' : 'Using default fallback image'
+                'fallbackImageUrl' => $path !== '' ? $backup . '/' . $path : $placeholder,
+                'message' => 'Using backup image domain',
             ], 200, $headers);
+        }
 
-        } catch (\Exception $e) {
-            Log::error('Fallback image URL error: ' . $e->getMessage());
-            Log::error($e->getTraceAsString());
-            $awsDomain = config('filesystems.disks.s3.domain') ?? config('filesystems.disks.do.domain', '');
-            $imageUrl = getOriginalImageUrlIDR($request->input('imageUrl', ''));
+        // Chỉ xử lý ảnh thuộc domain storage của site, tránh bị dùng làm proxy tải ảnh ngoài.
+        if (!$this->isOwnImageUrl($imageUrl)) {
+            return response()->json(['success' => false, 'fallbackImageUrl' => $placeholder], 200, $headers);
+        }
+
+        // S3 đang bị ngắt (lỗi liên tiếp): trả ngay ảnh mặc định, không giữ worker.
+        if (!ImageDomainState::s3Available()) {
             return response()->json([
                 'success' => false,
-                'fallbackImageUrl' => rtrim($awsDomain, '/'). '/' . ltrim($imageUrl, '/'),
-                'message' => 'Error processing image, using default fallback',
-                'error' => config('app.debug') ? $e->getMessage() : 'Internal server error'
-            ], 500, $headers);
+                'fallbackImageUrl' => $placeholder,
+                'message' => 'Storage temporarily unavailable',
+            ], 200, $headers);
         }
+
+        $newDomain = config('image-domain-replace.new_domain');
+        // checkOrCreateInBucketIDR tự báo cầu dao khi lỗi; không bọc guard() vì guard
+        // sẽ báo "thành công" (hàm không ném lỗi) và xoá bộ đếm lỗi.
+        try {
+            $processedUrl = checkOrCreateInBucketIDR($imageUrl, $newDomain);
+        } catch (\Throwable $e) {
+            ImageDomainState::reportS3Failure('fallback: ' . $e->getMessage());
+            $processedUrl = null;
+        }
+
+        if ($processedUrl === null || $processedUrl === $imageUrl) {
+            // checkOrCreateInBucketIDR trả về URL gốc khi không xử lý được
+            return response()->json([
+                'success' => false,
+                'fallbackImageUrl' => $placeholder,
+                'message' => 'Using default fallback image',
+            ], 200, $headers);
+        }
+
+        return response()->json([
+            'success' => true,
+            'fallbackImageUrl' => $processedUrl,
+            'message' => 'Image processed successfully',
+        ], 200, $headers);
+    }
+
+    protected function isOwnImageUrl($url)
+    {
+        $host = strtolower((string) parse_url($url, PHP_URL_HOST));
+        if ($host === '') {
+            return false;
+        }
+        $candidates = array_merge($this->oldDomains, [
+            config('image-domain-replace.new_domain'),
+            config('filesystems.disks.s3.domain'),
+            config('filesystems.disks.s3.url'),
+            config('filesystems.disks.do.domain'),
+            config('filesystems.disks.do.url'),
+        ]);
+        foreach ($candidates as $c) {
+            $c = trim((string) $c);
+            if ($c === '') {
+                continue;
+            }
+            if (strpos($c, '://') === false) {
+                $c = 'https://' . $c;
+            }
+            if (strtolower((string) parse_url($c, PHP_URL_HOST)) === $host) {
+                return true;
+            }
+        }
+        return false;
     }
 }

@@ -7,6 +7,10 @@ use Intervention\Image\Facades\Image;
 if (!function_exists('checkOrCreateInBucketIDR')) {
     function checkOrCreateInBucketIDR($url, $newDomain)
     {
+        // Cầu dao: S3 đang lỗi liên tiếp hoặc đã chuyển domain dự phòng thì bỏ qua ngay.
+        if (!\Sudo\ImageDomainReplace\Support\ImageDomainState::s3Available()) {
+            return $url;
+        }
         try {
             $awsDomain = config('filesystems.disks.s3.domain') ?? config('filesystems.disks.do.domain', '');
             $upload = getStorageDiskIDR();
@@ -28,9 +32,18 @@ if (!function_exists('checkOrCreateInBucketIDR')) {
             }
             
             // Step 1: Verify original image exists
-            if (!$upload->exists($originalPath)) {
+            // Laravel exists() tự bắt lỗi mạng và trả false, nên phải tự phát hiện S3 chết:
+            // trả false mà tốn gần hết connect_timeout thì coi là lỗi kết nối → báo cầu dao.
+            $startedAt = microtime(true);
+            $originalExists = $upload->exists($originalPath);
+            if (!$originalExists) {
+                $slowLimit = (float) config('image-domain-replace.slow_call_seconds', 1.5);
+                if ((microtime(true) - $startedAt) >= $slowLimit) {
+                    \Sudo\ImageDomainReplace\Support\ImageDomainState::reportS3Failure('exists timeout: ' . $originalPath);
+                }
                 return $url;
             }
+            \Sudo\ImageDomainReplace\Support\ImageDomainState::reportS3Success();
             
             // Step 2: Create original WebP version if it doesn't exist
             $originalWebpPath = $originalPath . '.webp';
@@ -67,11 +80,11 @@ if (!function_exists('checkOrCreateInBucketIDR')) {
             $finalUrl = rtrim($awsDomain, '/'). '/' . ltrim($resizeImagePath, '/');
             return $finalUrl;
             
-        } catch (\Exception $e) {
+        } catch (\Throwable $e) {
+            \Sudo\ImageDomainReplace\Support\ImageDomainState::reportS3Failure('checkOrCreateInBucket');
             Log::error('Error in checkOrCreateInBucket', [
                 'url' => $url,
                 'error' => $e->getMessage(),
-                'trace' => $e->getTraceAsString()
             ]);
             return $url;
         }
@@ -150,7 +163,7 @@ if (!function_exists('createResizedImageIDR')) {
             // Get image content with error handling
             $context = stream_context_create([
                 'http' => [
-                    'timeout' => 30,
+                    'timeout' => (int) config('image-domain-replace.fetch_timeout', 5),
                     'user_agent' => 'Mozilla/5.0 (compatible; ImageProcessor/1.0)',
                     'follow_location' => true
                 ]
@@ -160,7 +173,7 @@ if (!function_exists('createResizedImageIDR')) {
             $originalUrl = ltrim($originalUrl, '/');
             $originalUrl = $awsDomain . '/' . $originalUrl;
 
-            $imageContent = file_get_contents($originalUrl, false, $context);
+            $imageContent = @file_get_contents($originalUrl, false, $context);
             
             if ($imageContent === false) {
                 Log::error('Failed to fetch image content from: ' . $originalUrl);
@@ -265,7 +278,14 @@ if (!function_exists('createWebpImageIDR')) {
             $originalUrl = ltrim($originalUrl, '/');
             $originalUrl = $awsDomain . '/' . $originalUrl;
             
-            $imageContent = file_get_contents($originalUrl, false);
+            $context = stream_context_create([
+                'http' => [
+                    'timeout' => (int) config('image-domain-replace.fetch_timeout', 5),
+                    'user_agent' => 'Mozilla/5.0 (compatible; ImageProcessor/1.0)',
+                    'follow_location' => true
+                ]
+            ]);
+            $imageContent = @file_get_contents($originalUrl, false, $context);
             
             if ($imageContent === false) {
                 Log::error('Failed to fetch image content from: ' . $originalUrl);

@@ -7,6 +7,7 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Storage;
 use Intervention\Image\Facades\Image;
+use Sudo\ImageDomainReplace\Support\ImageDomainState;
 
 class ImageDomainReplaceMiddleware
 {
@@ -61,7 +62,7 @@ class ImageDomainReplaceMiddleware
             if (json_last_error() === JSON_ERROR_NONE && is_array($arrayContent)) {
                 array_walk_recursive($arrayContent, function (&$item, $key) use ($request) {
                     if (is_string($item)) {
-                        $item = $this->replaceImageDomains($item, $request);
+                        $item = $this->applyBackupDomain($this->replaceImageDomains($item, $request));
                     }
                 });
                 $response->setContent(json_encode($arrayContent));
@@ -73,9 +74,12 @@ class ImageDomainReplaceMiddleware
             
             // Always apply domain replacement
             $content = $this->replaceImageDomains($content, $request);
+            $content = $this->applyBackupDomain($content);
 
             // Only add fallback script if NOT admin or scms routes
-            if (!$request->is('admin/*') && !$request->is('admin') && !$request->is('scms/*')) {
+            // Đang dùng domain dự phòng thì không chèn script fallback (không cần gọi S3).
+            if (ImageDomainState::activeBackupDomain() === null
+                && !$request->is('admin/*') && !$request->is('admin') && !$request->is('scms/*')) {
                 $script = $this->getFallbackScript();
                 
                 // Tìm vị trí CUỐI CÙNG của </body>
@@ -128,9 +132,10 @@ class ImageDomainReplaceMiddleware
                 if (strpos($url, $oldDomain) !== false) {
                     if (strpos($url, $oldDomain) !== false) {
                         $url = str_replace($oldDomain, $this->newDomain, $url);
-                        if($request->ajax()){
-                            checkOrCreateInBucketIDR($url, $this->newDomain);
-                        }
+                        // Không gọi S3 (checkOrCreateInBucketIDR) trong request nữa:
+                        // S3 chậm/chết sẽ giữ worker PHP tới khi hết pool → sập cả web.
+                        // Ảnh thiếu bản resize/webp được tạo qua route fallback (có cầu dao).
+                        break;
                     }
                 }
             }
@@ -138,9 +143,76 @@ class ImageDomainReplaceMiddleware
         }, $content);
     }
 
+    /**
+     * Đang bật domain dự phòng: đổi host của các domain ảnh chính sang domain dự phòng,
+     * giữ nguyên phần đường dẫn (/<bucket>/<key>).
+     */
+    protected function applyBackupDomain($content)
+    {
+        $backup = ImageDomainState::activeBackupDomain();
+        if ($backup === null || !is_string($content) || $content === '') {
+            return $content;
+        }
+        $search = [];
+        foreach ($this->primaryImageHosts() as $host) {
+            $search[] = 'https://' . $host . '/';
+            $search[] = 'http://' . $host . '/';
+            $search[] = '//' . $host . '/';
+            // JSON đã escape dấu "/"
+            $search[] = 'https:\\/\\/' . $host . '\\/';
+        }
+        if (empty($search)) {
+            return $content;
+        }
+        $backupEscaped = str_replace('/', '\\/', $backup);
+        $replace = [];
+        foreach ($search as $s) {
+            $replace[] = strpos($s, '\\/') !== false ? $backupEscaped . '\\/' : $backup . '/';
+        }
+        return str_replace($search, $replace, $content);
+    }
+
+    /** Host của các domain ảnh chính (S3/CDN cũ và mới). */
+    protected function primaryImageHosts()
+    {
+        static $hosts = null;
+        if ($hosts !== null) {
+            return $hosts;
+        }
+        $urls = array_merge($this->oldDomains, [
+            $this->newDomain,
+            config('filesystems.disks.s3.domain'),
+            config('filesystems.disks.s3.url'),
+            config('filesystems.disks.do.domain'),
+            config('filesystems.disks.do.url'),
+        ]);
+        $extra = config('image-domain-replace.backup_replace_hosts', '');
+        if (is_string($extra) && $extra !== '') {
+            $urls = array_merge($urls, explode(',', $extra));
+        }
+        $hosts = [];
+        foreach ($urls as $u) {
+            $u = trim((string) $u);
+            if ($u === '' || $u === 'your.newdomain.com') {
+                continue;
+            }
+            if (strpos($u, '://') === false) {
+                $u = 'https://' . $u;
+            }
+            $h = strtolower((string) parse_url($u, PHP_URL_HOST));
+            if ($h !== '') {
+                $hosts[$h] = $h;
+            }
+        }
+        // host dài trước để không thay nhầm host con
+        usort($hosts, function ($a, $b) { return strlen($b) - strlen($a); });
+        return $hosts = array_values($hosts);
+    }
+
     public function getFallbackScript()
     {
-        $scriptPath = env('LINK_SCRIPT_JS') ?? '/vendor/image-domain-replace/js/script.min.js' . '?v=' . time();
+        // Không gắn ?v=time(): mỗi lượt xem tải lại script, trình duyệt/CDN không cache được.
+        $scriptPath = env('LINK_SCRIPT_JS') ?: '/vendor/image-domain-replace/js/script.min.js?v=' . config('image-domain-replace.asset_version', '4.2.0');
         
         return '
         <!-- Image Domain Replace Package -->

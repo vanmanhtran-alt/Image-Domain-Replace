@@ -11,8 +11,31 @@ class ImageDomainReplaceServiceProvider extends ServiceProvider
     public function register()
     {
         // Ghi đè cấu hình để thêm 'use_path_style_endpoint' cho S3 và DO
-        config()->set('filesystems.disks.s3.use_path_style_endpoint', true);
-        config()->set('filesystems.disks.do.use_path_style_endpoint', true);
+        // Chỉ đặt khi disk đã khai báo: set vào disk chưa có sẽ tạo disk thiếu "driver",
+        // Laravel 11+ lỗi "Undefined array key driver" ở FilesystemServiceProvider.
+        foreach (['s3', 'do'] as $disk) {
+            if (is_array(config("filesystems.disks.$disk")) && config("filesystems.disks.$disk.driver")) {
+                config()->set("filesystems.disks.$disk.use_path_style_endpoint", true);
+            }
+        }
+
+        // Giới hạn thời gian gọi S3 cho disk s3/do. Mặc định Guzzle/AWS SDK không có timeout
+        // và tự thử lại 3 lần, S3 chết là worker PHP bị giữ tới vài phút → cạn pool → sập web.
+        // Chỉ đặt khi site chưa tự cấu hình.
+        foreach (['s3', 'do'] as $disk) {
+            if (!is_array(config("filesystems.disks.$disk")) || !config("filesystems.disks.$disk.driver")) {
+                continue;
+            }
+            if (config("filesystems.disks.$disk.http") === null) {
+                config()->set("filesystems.disks.$disk.http", [
+                    'connect_timeout' => (float) env('IMAGE_S3_CONNECT_TIMEOUT', 2),
+                    'timeout' => (float) env('IMAGE_S3_TIMEOUT', 5),
+                ]);
+            }
+            if (config("filesystems.disks.$disk.retries") === null) {
+                config()->set("filesystems.disks.$disk.retries", (int) env('IMAGE_S3_RETRIES', 1));
+            }
+        }
         
         // Đăng ký License Manager service
         $this->app->singleton('image-domain-replace.license-manager', function ($app) {
