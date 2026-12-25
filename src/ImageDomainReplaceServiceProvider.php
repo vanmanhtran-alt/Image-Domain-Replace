@@ -19,23 +19,13 @@ class ImageDomainReplaceServiceProvider extends ServiceProvider
             }
         }
 
-        // Giới hạn thời gian gọi S3 cho disk s3/do. Mặc định Guzzle/AWS SDK không có timeout
-        // và tự thử lại 3 lần, S3 chết là worker PHP bị giữ tới vài phút → cạn pool → sập web.
-        // Chỉ đặt khi site chưa tự cấu hình.
-        foreach (['s3', 'do'] as $disk) {
-            if (!is_array(config("filesystems.disks.$disk")) || !config("filesystems.disks.$disk.driver")) {
-                continue;
-            }
-            if (config("filesystems.disks.$disk.http") === null) {
-                config()->set("filesystems.disks.$disk.http", [
-                    'connect_timeout' => (float) env('IMAGE_S3_CONNECT_TIMEOUT', 2),
-                    'timeout' => (float) env('IMAGE_S3_TIMEOUT', 5),
-                ]);
-            }
-            if (config("filesystems.disks.$disk.retries") === null) {
-                config()->set("filesystems.disks.$disk.retries", (int) env('IMAGE_S3_RETRIES', 1));
-            }
-        }
+        // Giới hạn thời gian gọi S3 cho disk s3/do (xem applyS3Timeouts).
+        $this->applyS3Timeouts();
+        // Lõi media Sudo CMS (RvMedia::setS3Disk) ghi đè cả disk s3 lúc boot, làm mất
+        // http/retries; đặt lại sau khi app boot xong.
+        $this->app->booted(function () {
+            $this->applyS3Timeouts();
+        });
         
         // Đăng ký License Manager service
         $this->app->singleton('image-domain-replace.license-manager', function ($app) {
@@ -121,6 +111,38 @@ class ImageDomainReplaceServiceProvider extends ServiceProvider
         $this->registerLicenseThrottleMiddleware();
     }
     
+    /**
+     * Mặc định Guzzle/AWS SDK không có timeout và tự thử lại 3 lần: S3 chết là worker
+     * PHP bị giữ tới vài phút → cạn pool → sập web. Chỉ đặt khi site chưa tự cấu hình.
+     */
+    protected function applyS3Timeouts()
+    {
+        foreach (['s3', 'do', 'r2'] as $disk) {
+            if (!is_array(config("filesystems.disks.$disk")) || !config("filesystems.disks.$disk.driver")) {
+                continue;
+            }
+            $changed = false;
+            if (config("filesystems.disks.$disk.http") === null) {
+                config()->set("filesystems.disks.$disk.http", [
+                    'connect_timeout' => (float) env('IMAGE_S3_CONNECT_TIMEOUT', 2),
+                    'timeout' => (float) env('IMAGE_S3_TIMEOUT', 5),
+                ]);
+                $changed = true;
+            }
+            if (config("filesystems.disks.$disk.retries") === null) {
+                config()->set("filesystems.disks.$disk.retries", (int) env('IMAGE_S3_RETRIES', 0));
+                $changed = true;
+            }
+            // Disk đã được tạo trước đó thì phải tạo lại để nhận cấu hình mới
+            if ($changed && $this->app->resolved('filesystem')) {
+                try {
+                    $this->app['filesystem']->forgetDisk($disk);
+                } catch (\Throwable $e) {
+                }
+            }
+        }
+    }
+
      /**
       * Boot license validation logic
       */

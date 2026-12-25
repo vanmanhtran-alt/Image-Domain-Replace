@@ -92,7 +92,7 @@ STORAGE_MONITORING_ENABLED -> Check Khoá dung lượng website
 
 **Chống timeout**
 - Middleware không còn gọi S3 trong request (trước đây request AJAX gọi `checkOrCreateInBucketIDR` cho từng ảnh).
-- Disk `s3`/`do` được đặt mặc định `http.connect_timeout=2`, `http.timeout=5`, `retries=1` nếu site chưa tự cấu hình (`IMAGE_S3_CONNECT_TIMEOUT`, `IMAGE_S3_TIMEOUT`, `IMAGE_S3_RETRIES`).
+- Disk `s3`/`do` được đặt mặc định `http.connect_timeout=2`, `http.timeout=5`, `retries=0` nếu site chưa tự cấu hình (`IMAGE_S3_CONNECT_TIMEOUT`, `IMAGE_S3_TIMEOUT`, `IMAGE_S3_RETRIES`). S3 treo: mỗi lệnh tối đa ~5s thay vì vô hạn..
 - Cầu dao: S3 lỗi `IMAGE_S3_BREAKER_THRESHOLD` (3) lần trong `IMAGE_S3_BREAKER_WINDOW` (60s) thì ngưng gọi S3 `IMAGE_S3_BREAKER_COOLDOWN` (300s); route fallback trả ngay ảnh mặc định.
 - Route `/ajax/get-fallback-image-url`: throttle `IMAGE_FALLBACK_THROTTLE` (60,1), chỉ nhận URL thuộc domain storage của site.
 - Tải ảnh gốc khi resize/webp có timeout `IMAGE_FETCH_TIMEOUT` (5s).
