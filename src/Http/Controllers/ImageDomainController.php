@@ -11,10 +11,10 @@ use Sudo\ImageDomainReplace\Support\ImageDomainState;
 /**
  * sudo.vn bật/tắt domain ảnh dự phòng cho website.
  *
- * POST /marketplace-api/image-domain   header token: <MARKETPLACE_TOKEN>
+ * POST /marketplace-api/switch-image-domain   header token: <MARKETPLACE_TOKEN>
  *   {"mode": "backup", "backup_domain": "https://img-backup.sudospaces.com"}
  *   {"mode": "primary"}
- * GET  /marketplace-api/image-domain   header token: <MARKETPLACE_TOKEN>
+ * GET  /marketplace-api/image-domain-status   header token: <MARKETPLACE_TOKEN>
  */
 class ImageDomainController extends Controller
 {

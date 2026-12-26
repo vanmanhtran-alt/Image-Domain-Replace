@@ -100,10 +100,10 @@ STORAGE_MONITORING_ENABLED -> Check Khoá dung lượng website
 
 **Domain ảnh dự phòng (sudo.vn điều khiển)**
 ```
-POST /marketplace-api/image-domain   header token: <MARKETPLACE_TOKEN>
+POST /marketplace-api/switch-image-domain   header token: <MARKETPLACE_TOKEN>
 {"mode":"backup","backup_domain":"https://img-backup.sudospaces.com"}
 {"mode":"primary"}
-GET  /marketplace-api/image-domain
+GET  /marketplace-api/image-domain-status
 ```
 - Trạng thái lưu ở `storage/app/image-domain-replace.json` (không mất khi `cache:clear`, không sửa `.env`, Octane không cần restart).
 - Chế độ backup: đổi host các domain ảnh chính sang domain dự phòng trong HTML/JSON, không chèn script fallback, không gọi S3.
