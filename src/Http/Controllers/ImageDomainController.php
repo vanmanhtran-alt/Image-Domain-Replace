@@ -18,8 +18,6 @@ use Sudo\ImageDomainReplace\Support\ImageDomainState;
  */
 class ImageDomainController extends Controller
 {
-    const PUBLIC_DEFAULT_TOKEN_SHA1 = '8b97df2eba8874ab75f145311dd1a8936ba34883';
-
     public function show(Request $request): JsonResponse
     {
         if (!$this->validToken($request)) {
@@ -81,11 +79,6 @@ class ImageDomainController extends Controller
     {
         $token = (string) $request->header('token', '');
         $expected = (string) config('image-domain-replace.license.marketplace.token');
-        // Token mặc định nằm công khai trong config/license.php của gói: không chấp nhận
-        // cho việc đổi domain ảnh. Site phải đặt MARKETPLACE_TOKEN riêng trong .env.
-        if (sha1($expected) === self::PUBLIC_DEFAULT_TOKEN_SHA1) {
-            return false;
-        }
         return $token !== '' && $expected !== '' && hash_equals($expected, $token);
     }
 
